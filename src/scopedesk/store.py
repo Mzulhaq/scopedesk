@@ -12,11 +12,14 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     ForeignKey,
+    Index,
     Integer,
     MetaData,
     String,
     Table,
+    and_,
     create_engine,
+    delete,
     event,
     func,
     insert,
@@ -27,8 +30,10 @@ from sqlalchemy import (
 )
 from sqlalchemy.engine import URL, Connection, make_url
 from sqlalchemy.exc import ArgumentError
+from sqlalchemy.sql.expression import ColumnElement
 
 SCHEMA_VERSION = 1
+MAX_VERSION = 2_147_483_647
 ROLES = frozenset(("viewer", "editor", "admin"))
 TOKEN_PATTERN = re.compile(r"sd_[A-Za-z0-9_-]{43}")
 
@@ -57,6 +62,33 @@ api_keys = Table(
     Column("revoked_at", BigInteger),
     CheckConstraint("role IN ('viewer', 'editor', 'admin')", name="api_keys_valid_role"),
 )
+tickets = Table(
+    "tickets",
+    metadata,
+    Column("tenant_id", String(36), ForeignKey("tenants.id"), primary_key=True),
+    Column("id", String(36), primary_key=True),
+    Column("title", String(120), nullable=False),
+    Column("body", String(2000), nullable=False),
+    Column("status", String(6), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("created_at", BigInteger, nullable=False),
+    Column("updated_at", BigInteger, nullable=False),
+    CheckConstraint("status IN ('open', 'closed')", name="tickets_valid_status"),
+    CheckConstraint(f"version BETWEEN 1 AND {MAX_VERSION}", name="tickets_valid_version"),
+)
+audit_events = Table(
+    "audit_events",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("tenant_id", String(36), ForeignKey("tenants.id"), nullable=False),
+    Column("ticket_id", String(36), nullable=False),
+    Column("actor_key_id", String(36), ForeignKey("api_keys.id"), nullable=False),
+    Column("action", String(7), nullable=False),
+    Column("version", Integer, nullable=False),
+    Column("occurred_at", BigInteger, nullable=False),
+    CheckConstraint("action IN ('created', 'updated', 'deleted')", name="audit_valid_action"),
+)
+Index("ix_audit_events_tenant_id_id", audit_events.c.tenant_id, audit_events.c.id)
 
 
 class DomainError(Exception):
@@ -77,6 +109,66 @@ def _canonical_uuid(value: object) -> bool:
 
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("ascii")).hexdigest()
+
+
+def _has_unsafe_text(value: str, allowed_controls: str = "") -> bool:
+    return any(
+        category(character) in ("Cc", "Cs") and character not in allowed_controls
+        for character in value
+    )
+
+
+def _validate_ticket_fields(title: str, body: str, status: str) -> None:
+    if (
+        not isinstance(title, str)
+        or not 1 <= len(title) <= 120
+        or not title.strip()
+        or _has_unsafe_text(title)
+        or not isinstance(body, str)
+        or len(body) > 2000
+        or _has_unsafe_text(body, allowed_controls="\n\t")
+        or not isinstance(status, str)
+        or status not in ("open", "closed")
+    ):
+        raise DomainError(422, "invalid_ticket")
+
+
+def _validate_ticket_version(version: int) -> None:
+    if type(version) is not int or not 1 <= version <= MAX_VERSION:
+        raise DomainError(400, "invalid_version")
+
+
+def _ticket_scope(tenant_id: str, ticket_id: str) -> ColumnElement[bool]:
+    if not _canonical_uuid(ticket_id):
+        raise DomainError(404, "ticket_not_found")
+    return and_(tickets.c.tenant_id == tenant_id, tickets.c.id == ticket_id)
+
+
+def _current_ticket_version(conn: Connection, scope: ColumnElement[bool]) -> int:
+    version = conn.scalar(select(tickets.c.version).where(scope))
+    if version is None:
+        raise DomainError(404, "ticket_not_found")
+    return version
+
+
+def _record_ticket_event(
+    conn: Connection,
+    actor: dict[str, str],
+    ticket_id: str,
+    action: str,
+    version: int,
+    occurred_at: int,
+) -> None:
+    conn.execute(
+        insert(audit_events).values(
+            tenant_id=actor["tenant_id"],
+            ticket_id=ticket_id,
+            actor_key_id=actor["key_id"],
+            action=action,
+            version=version,
+            occurred_at=occurred_at,
+        )
+    )
 
 
 class Database:
@@ -142,7 +234,7 @@ class Database:
             not isinstance(name, str)
             or not 1 <= len(name) <= 80
             or not name.strip()
-            or any(category(character) in ("Cc", "Cs") for character in name)
+            or _has_unsafe_text(name)
         ):
             raise DomainError(400, "invalid_tenant_name")
 
@@ -190,6 +282,91 @@ class Database:
     def authenticate(self, token: str | None) -> dict[str, str]:
         with self.engine.begin() as conn:
             return self._authenticate(conn, token)
+
+    def create_ticket(self, token: str, title: str, body: str = "") -> dict[str, str | int]:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            if actor["role"] not in ("editor", "admin"):
+                raise DomainError(403, "forbidden")
+            _validate_ticket_fields(title, body, "open")
+
+            now = self._now(conn)
+            ticket_id = str(uuid4())
+            ticket = {
+                "id": ticket_id,
+                "tenant_id": actor["tenant_id"],
+                "title": title,
+                "body": body,
+                "status": "open",
+                "version": 1,
+                "created_at": now,
+                "updated_at": now,
+            }
+            conn.execute(insert(tickets).values(**ticket))
+            _record_ticket_event(conn, actor, ticket_id, "created", 1, now)
+            return ticket
+
+    def get_ticket(self, token: str, ticket_id: str) -> dict[str, str | int]:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            scope = _ticket_scope(actor["tenant_id"], ticket_id)
+            ticket = conn.execute(select(tickets).where(scope)).mappings().one_or_none()
+            if ticket is None:
+                raise DomainError(404, "ticket_not_found")
+            return dict(ticket)
+
+    def replace_ticket(
+        self, token: str, ticket_id: str, version: int, title: str, body: str, status: str
+    ) -> dict[str, str | int]:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            if actor["role"] not in ("editor", "admin"):
+                raise DomainError(403, "forbidden")
+            scope = _ticket_scope(actor["tenant_id"], ticket_id)
+            _validate_ticket_version(version)
+            _validate_ticket_fields(title, body, status)
+
+            now = self._now(conn)
+            replacement = (
+                conn.execute(
+                    update(tickets)
+                    .where(scope, tickets.c.version == version, tickets.c.version < MAX_VERSION)
+                    .values(
+                        title=title,
+                        body=body,
+                        status=status,
+                        version=tickets.c.version + 1,
+                        updated_at=now,
+                    )
+                    .returning(tickets)
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if replacement is None:
+                if _current_ticket_version(conn, scope) == version == MAX_VERSION:
+                    raise DomainError(409, "version_exhausted")
+                raise DomainError(412, "stale_version")
+
+            _record_ticket_event(conn, actor, ticket_id, "updated", replacement["version"], now)
+            return dict(replacement)
+
+    def delete_ticket(self, token: str, ticket_id: str, version: int) -> None:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            if actor["role"] != "admin":
+                raise DomainError(403, "forbidden")
+            scope = _ticket_scope(actor["tenant_id"], ticket_id)
+            _validate_ticket_version(version)
+
+            deleted = conn.execute(
+                delete(tickets).where(scope, tickets.c.version == version).returning(tickets.c.id)
+            ).scalar_one_or_none()
+            if deleted is None:
+                _current_ticket_version(conn, scope)
+                raise DomainError(412, "stale_version")
+
+            _record_ticket_event(conn, actor, ticket_id, "deleted", version, self._now(conn))
 
     def _authenticate(self, conn: Connection, token: str | None) -> dict[str, str]:
         if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):

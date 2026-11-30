@@ -8,7 +8,7 @@ A compact support-ticket API uses operator-issued opaque API keys, each bound to
 
 Python 3.11/3.13, FastAPI, SQLAlchemy Core, file SQLite by default, optional PostgreSQL 17, pytest, Ruff and GitHub Actions. No paid services, external data, UI, model, signup/login, notification delivery or production deployment. Only synthetic demo tickets. Operator CLI access implies trusted database access.
 
-Tables: version marker, tenants, API keys, tickets, audit events. Tenant UUID plus ticket UUID scopes every lookup/mutation. Schema initialization is single-operator; unknown schema versions fail closed. Keys expire using database time. A request authorized before revocation may finish; subsequent authentication must fail. No authentication cache.
+Tables: version marker, tenants, API keys, tickets, audit events. Tenant UUID plus ticket UUID scopes every lookup/mutation. Schema initialization is single-operator; unknown schema versions fail closed. Keys expire using whole epoch-second database time: nominal TTL can be up to one second shorter than wall-clock elapsed time. A request authorized before expiry or revocation may finish; subsequent authentication must fail. No authentication cache.
 
 Ticket fields: UUID id, tenant_id, title (1–120 nonblank characters), body (0–2,000 characters), status (`open`/`closed`), positive integer version, database timestamps. No mass assignment: API accepts only title/body on create, and title/body/status on replacement. Reads/writes from another tenant return the same 404 as a missing ticket, without contents. Insufficient role returns 403 before object lookup. Missing/invalid/expired/revoked tokens share a generic 401.
 
