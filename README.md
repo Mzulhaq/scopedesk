@@ -1,6 +1,6 @@
 # ScopeDesk
 
-**Release candidate — final demo, distribution and container verification in progress.** ScopeDesk is a tenant-isolated support-ticket API built to demonstrate authorization boundaries and auditable SQL mutations. See [design and milestone plan](docs/design.md) for the implementation sequence.
+ScopeDesk is a tenant-isolated support-ticket API built to demonstrate authorization boundaries and auditable SQL mutations. **Verified:** 152 tests, 97% package statement coverage, a real HTTP demo, clean wheel installation, and CI covering SQLite, PostgreSQL, Windows and Docker. See [validation evidence](docs/validation.md) for scope and results, and the [design and milestone plan](docs/design.md) for the implementation sequence.
 
 It provides tenant/key provisioning, expiry/revocation, tenant-scoped ticket CRUD and paginated audit metadata. Tests exercise role permissions, cross-tenant requests, contention and rollback. It is a local teaching service using synthetic tickets; no paid services, private data or AI model is required.
 

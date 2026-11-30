@@ -16,6 +16,7 @@ Windows, Python 3.11.9. Commands run from the repository root using the project 
 | Clean environment `python -m pip check` and `python scripts/demo.py` | No broken requirements; demo produced the same counts |
 | Clean-wheel CLI and checked-in JSON examples | Help/entry point, provisioning, server startup, ticket creation and conditional replacement passed; revocation rejected the next request |
 | Independent code/documentation review | No remaining material findings; separate demo run confirmed temporary-file cleanup |
+| Publication review | 32 tracked/staged files scanned; no credential or private-path patterns found; all examples synthetic |
 
 The store contention test starts eight writers with separate database engines/connections, all using version 1. One update succeeds, seven return 412, final version is 2, and audit history contains exactly creation plus the winning update. Audit-insert failure tests for create, replace and delete preserve both original ticket and event state. HTTP injection checks also verify generic 503 responses without synthetic SQL/credential text. These are correctness scenarios, not throughput or production measurements.
 
@@ -39,4 +40,14 @@ The demo waits for the actual SQLite database-clock expiry; no fake clock or ext
 
 All three SQLite/PostgreSQL jobs passed in [pagination milestone run 46437895960](https://github.com/Mzulhaq/scopedesk/actions/runs/46437895960), commit `44a593f8e69ecc499077e4afc0bbc75fe4e02e90`. This exercises Python 3.11/3.13 on Linux and PostgreSQL 17 integration on Python 3.11. Earlier credential and lifecycle increments also passed their workflows.
 
-The final workflow adds Windows and nonroot Docker execution with external networking disabled. Docker is not installed on this workstation. Local demo and clean distribution checks passed; all five remote jobs must also pass before the weekly project is marked complete.
+All five jobs in [implementation run 46438936981](https://github.com/Mzulhaq/scopedesk/actions/runs/46438936981) passed at commit `9cec86daec4384a9c55c03e11dbf9f6cbfdf7769`:
+
+| Job | Verified checks |
+| --- | --- |
+| Python 3.11 / SQLite, Linux | Locked installation, dependency consistency, Ruff, tests with coverage, real HTTP demo, source/wheel build |
+| Python 3.13 / SQLite, Linux | Same checks on Python 3.13 |
+| Python 3.11 / PostgreSQL 17, Linux | Same checks; database tests use PostgreSQL, standalone demo uses SQLite |
+| Python 3.11 / Windows | Locked installation, tests and real HTTP demo |
+| Container | `docker build -t scopedesk .` and `docker run --rm --network none scopedesk` |
+
+Docker is not installed on the local workstation; GitHub Actions verified the build and nonroot, network-disabled HTTP demo. These results establish the named scenarios and environments, not production reliability or security certification. Subsequent documentation commits run the same [CI workflow](https://github.com/Mzulhaq/scopedesk/actions/workflows/ci.yml). The local portfolio ledger verifies the final published commit and workflow before marking the week complete.
