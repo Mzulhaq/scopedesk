@@ -3,7 +3,7 @@
 import hashlib
 import re
 import secrets
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from unicodedata import category
 from uuid import UUID, uuid4
 
@@ -28,12 +28,13 @@ from sqlalchemy import (
     text,
     update,
 )
-from sqlalchemy.engine import URL, Connection, make_url
+from sqlalchemy.engine import URL, Connection, RowMapping, make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.sql.expression import ColumnElement
 
 SCHEMA_VERSION = 1
 MAX_VERSION = 2_147_483_647
+MAX_AUDIT_ID = 2_147_483_647
 ROLES = frozenset(("viewer", "editor", "admin"))
 TOKEN_PATTERN = re.compile(r"sd_[A-Za-z0-9_-]{43}")
 
@@ -169,6 +170,18 @@ def _record_ticket_event(
             occurred_at=occurred_at,
         )
     )
+
+
+def _validate_page_limit(limit: int) -> None:
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise DomainError(400, "invalid_limit")
+
+
+def _page(rows: Sequence[RowMapping], limit: int) -> dict[str, object]:
+    return {
+        "items": [dict(row) for row in rows[:limit]],
+        "next_after": rows[limit - 1]["id"] if len(rows) > limit else None,
+    }
 
 
 class Database:
@@ -367,6 +380,38 @@ class Database:
                 raise DomainError(412, "stale_version")
 
             _record_ticket_event(conn, actor, ticket_id, "deleted", version, self._now(conn))
+
+    def list_tickets(
+        self, token: str, limit: int = 20, after: str | None = None
+    ) -> dict[str, object]:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            _validate_page_limit(limit)
+            if after is not None and not _canonical_uuid(after):
+                raise DomainError(400, "invalid_cursor")
+
+            query = select(tickets).where(tickets.c.tenant_id == actor["tenant_id"])
+            if after is not None:
+                query = query.where(tickets.c.id > after)
+            rows = conn.execute(query.order_by(tickets.c.id).limit(limit + 1)).mappings().all()
+            return _page(rows, limit)
+
+    def list_audit(self, token: str, limit: int = 20, after: int = 0) -> dict[str, object]:
+        with self.engine.begin() as conn:
+            actor = self._authenticate(conn, token)
+            if actor["role"] != "admin":
+                raise DomainError(403, "forbidden")
+            _validate_page_limit(limit)
+            if type(after) is not int or not 0 <= after <= MAX_AUDIT_ID:
+                raise DomainError(400, "invalid_cursor")
+
+            query = (
+                select(audit_events)
+                .where(audit_events.c.tenant_id == actor["tenant_id"], audit_events.c.id > after)
+                .order_by(audit_events.c.id)
+                .limit(limit + 1)
+            )
+            return _page(conn.execute(query).mappings().all(), limit)
 
     def _authenticate(self, conn: Connection, token: str | None) -> dict[str, str]:
         if not isinstance(token, str) or not TOKEN_PATTERN.fullmatch(token):

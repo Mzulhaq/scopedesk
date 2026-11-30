@@ -1,8 +1,8 @@
 # ScopeDesk
 
-**In progress — ticket lifecycle milestone.** A tenant-isolated support-ticket API built to demonstrate authorization boundaries and auditable SQL mutations. See [design and milestone plan](docs/design.md) for implemented and planned scope.
+**In progress — pagination and failure-case milestone.** A tenant-isolated support-ticket API built to demonstrate authorization boundaries and auditable SQL mutations. See [design and milestone plan](docs/design.md) for implemented and planned scope.
 
-This milestone provides a versioned database, tenant/key provisioning, expiry/revocation, authenticated identity, tenant-scoped ticket CRUD and transactional audit metadata. Paginated ticket/audit reads, contention and rollback tests, and the full executable demo are planned for later milestones.
+This milestone provides a versioned database, tenant/key provisioning, expiry/revocation, authenticated identity, tenant-scoped ticket CRUD and paginated audit metadata. Tests exercise contention and rollback. The full executable demo, clean distribution verification and container checks are planned next.
 
 Requires Python 3.11 or 3.13:
 
@@ -34,7 +34,7 @@ Tests use temporary SQLite databases. Optional `TEST_DATABASE_URL` must point to
 
 Every request uses a single `Authorization: Bearer TOKEN` header. The key determines tenant identity and role; body fields and tenant headers cannot override it. Invalid, expired and revoked credentials return the same 401 response. Tokens and hashes are never returned by the HTTP API.
 
-| Role | Read | Create / replace | Delete | Audit read (planned next) |
+| Role | Read | Create / replace | Delete | Audit read |
 | --- | --- | --- | --- | --- |
 | viewer | yes | no | no | no |
 | editor | yes | yes | no | no |
@@ -47,3 +47,11 @@ Every request uses a single `Authorization: Bearer TOKEN` header. The key determ
 Wrong-tenant and missing ticket IDs return identical 404 bodies. A role denied the operation receives 403 before object lookup. Authorization is enforced in storage methods as well as HTTP routes. Request bodies are streamed with a 16 KiB cap; malformed JSON, duplicate keys and nonfinite numbers are rejected. Strict field checks prevent caller-supplied ownership, role or version changes.
 
 Each successful create/update/delete inserts metadata into the audit table in the same transaction: tenant, ticket, actor key ID, action, version and time. Ticket content, raw credentials and hashes are excluded. Deleting a ticket retains its audit records. These records are application-controlled history, not tamper-proof evidence against a database administrator. HTTP database failures return generic 503 errors. Responses are marked `Cache-Control: no-store`.
+
+## Browse tickets and audit records
+
+`GET /v1/tickets?limit=20&after=UUID` returns `{"items":[...],"next_after":null}` or a cursor for the next page. `after` is optional; IDs sort ascending. `GET /v1/audit?limit=20&after=0` uses integer event IDs and requires an admin key. Both support limits 1–100, reject duplicate/unknown query parameters, and retain the tenant predicate when the cursor is forged or belongs to another tenant. Cursors are positions, not access credentials.
+
+Each page is a separate query against current data. There is no cross-page snapshot: newly inserted smaller ticket UUIDs may be missed. PostgreSQL can allocate audit IDs that commit out of order, so an event with a lower ID may become visible after a later page has already advanced past it. Audit pagination is for browsing retained history, **not a lossless change feed**. Keys and records have no automatic pruning policy.
+
+The concurrency test starts eight writers using independent database engines against the same version. Exactly one update succeeds, seven receive stale-version conflicts, and only the winning mutation adds an audit event. Fault injection verifies create, update and delete roll back completely when audit insertion fails. These are fixed correctness checks, not throughput benchmarks.

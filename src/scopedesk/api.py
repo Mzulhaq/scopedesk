@@ -71,6 +71,22 @@ def ticket_response(ticket: dict, status=200) -> JSONResponse:
     return JSONResponse(ticket, status_code=status, headers={"ETag": f'"{ticket["version"]}"'})
 
 
+def page_parameters(request: Request, audit=False) -> tuple[int, str | int | None]:
+    pairs = request.query_params.multi_items()
+    if any(key not in {"limit", "after"} for key, _ in pairs) or len(pairs) != len(dict(pairs)):
+        raise DomainError(400, "invalid_query")
+    limit = request.query_params.get("limit", "20")
+    if not re.fullmatch(r"[1-9][0-9]{0,2}", limit) or int(limit) > 100:
+        raise DomainError(400, "invalid_limit")
+    after = request.query_params.get("after")
+    if audit:
+        after = "0" if after is None else after
+        if not re.fullmatch(r"0|[1-9][0-9]{0,9}", after) or int(after) > 2_147_483_647:
+            raise DomainError(400, "invalid_cursor")
+        after = int(after)
+    return int(limit), after
+
+
 def create_app(db: Database) -> FastAPI:
     app = FastAPI(title="ScopeDesk", version="0.1.0")
 
@@ -111,6 +127,21 @@ def create_app(db: Database) -> FastAPI:
         payload = await ticket_body(request)
         ticket = await run_in_threadpool(db.create_ticket, token, **payload)
         return ticket_response(ticket, 201)
+
+    @app.get("/v1/tickets")
+    def list_tickets(request: Request):
+        token = bearer(request)
+        db.authenticate(token)
+        limit, after = page_parameters(request)
+        return db.list_tickets(token, limit, after)
+
+    @app.get("/v1/audit")
+    def list_audit(request: Request):
+        token = bearer(request)
+        if db.authenticate(token)["role"] != "admin":
+            raise DomainError(403, "forbidden")
+        limit, after = page_parameters(request, audit=True)
+        return db.list_audit(token, limit, after)
 
     @app.get("/v1/tickets/{ticket_id}")
     def get_ticket(ticket_id: str, request: Request):
